@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.0 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.1 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -48,7 +48,16 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.0');
+define('VERSION',       '1.1.1');
+// Show fatal errors on the console: pfSense's PHP CLI otherwise exits silently.
+error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
+ini_set('display_errors', 'stderr');
+register_shutdown_function(function () {
+	$e = error_get_last();
+	if ($e && in_array($e['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+		fwrite(STDERR, "FATAL: {$e['message']} ({$e['file']}:{$e['line']})" . PHP_EOL);
+	}
+});
 define('BASE',          '/root/pia');
 define('CRED',          BASE . '/credentials');
 define('CONF',          BASE . '/pia-wg.ini');
@@ -254,7 +263,7 @@ function pia_addkey($region, $token, $pub, $exclude_ips = []) {
 	throw new Exception("could not register key in {$region['id']} ($last)");
 }
 
-function wg_pubkey($priv) {
+function piawg_pubkey($priv) {
 	$p = proc_open([WG, 'pubkey'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
 	if (!is_resource($p)) {
 		throw new Exception("could not run wg pubkey");
@@ -291,7 +300,7 @@ function is_air($c) {
  * file once (provision) and afterwards only moves the peer endpoint between AirVPN servers
  * that match the tunnel's 'region' (cities, country codes or server names). */
 
-function is_v4($ip) {
+function piawg_is_v4($ip) {
 	return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
 }
 
@@ -327,7 +336,7 @@ function air_entry_ip($s, $entry) {
 
 /* Which AirVPN server and entry IP (1-4) an endpoint (IP or hostname) belongs to. */
 function air_find_endpoint($host) {
-	$ip = is_v4($host) ? $host : gethostbyname($host);
+	$ip = piawg_is_v4($host) ? $host : gethostbyname($host);
 	foreach (air_servers() as $s) {
 		for ($n = 1; $n <= 4; $n++) {
 			if (($s["ip_v4_in$n"] ?? '') === $ip) {
@@ -394,7 +403,7 @@ function parse_wg_conf($path) {
 	$p = $c['peer'] ?? [];
 	$addr = null;
 	foreach (preg_split('/\s*,\s*/', $i['address'] ?? '') as $a) {
-		if (is_v4(explode('/', $a)[0])) {
+		if (piawg_is_v4(explode('/', $a)[0])) {
 			$addr = explode('/', $a)[0];
 			break;
 		}
@@ -432,15 +441,15 @@ function air_gateway($ip) {
 	return long2ip(($l & 1) ? $l - 1 : $l + 1);
 }
 
-function handshake_ts($tun) {
+function piawg_handshake_ts($tun) {
 	exec(WG . ' show ' . escapeshellarg($tun) . ' latest-handshakes 2>/dev/null', $o, $rc);
 	return ($rc === 0 && $o) ? (int)(preg_split('/\s+/', trim($o[0]))[1] ?? 0) : null;
 }
 
 /* Wait for a handshake newer than both $since and the handshake seen before the change. */
-function wait_handshake($tun, $since, $before, $secs) {
+function piawg_wait_handshake($tun, $since, $before, $secs) {
 	for ($i = 0; $i <= $secs; $i += 2) {
-		$ts = handshake_ts($tun);
+		$ts = piawg_handshake_ts($tun);
 		if ($ts !== null && $ts >= $since && $ts > (int)$before) {
 			return true;
 		}
@@ -450,7 +459,7 @@ function wait_handshake($tun, $since, $before, $secs) {
 }
 
 /* Re-create the peer so WireGuard drops the old session and handshakes at once. */
-function wg_set_peer($tun, $key, $psk, $endpoint, $allowed, $keepalive) {
+function piawg_set_peer($tun, $key, $psk, $endpoint, $allowed, $keepalive) {
 	exec(WG . ' set ' . escapeshellarg($tun) . ' peer ' . escapeshellarg($key) . ' remove 2>&1');
 	$cmd = WG . ' set ' . escapeshellarg($tun) . ' peer ' . escapeshellarg($key)
 		. ' endpoint ' . escapeshellarg($endpoint)
@@ -473,7 +482,7 @@ function wg_set_peer($tun, $key, $psk, $endpoint, $allowed, $keepalive) {
 }
 
 /* Find a configured tunnel's single peer. Returns [peer index, peer, allowed IPs]. */
-function wg_locate($tun, $c) {
+function piawg_locate($tun, $c) {
 	$tunnels = config_get_path('installedpackages/wireguard/tunnels/item', []);
 	if (index_by($tunnels, 'name', $tun) === null) {
 		throw new Exception("$tun not found under VPN > WireGuard > Tunnels");
@@ -502,7 +511,7 @@ function wg_locate($tun, $c) {
  * same). Each candidate must complete a handshake; if none does, the old endpoint is restored. */
 function refresh_tunnel_airvpn($tun, $c, $exclude = []) {
 	pfsense_includes();
-	[$pi, $peer, $allowed] = wg_locate($tun, $c);
+	[$pi, $peer, $allowed] = piawg_locate($tun, $c);
 	$key = $peer['publickey'] ?? '';
 	$psk = $peer['presharedkey'] ?? '';
 	$port = ($peer['port'] ?? '') ?: '1637';
@@ -522,13 +531,13 @@ function refresh_tunnel_airvpn($tun, $c, $exclude = []) {
 	$tried = [];
 	foreach (array_slice($cands, 0, 3) as $s) {
 		$ip = air_entry_ip($s, $entry);
-		if (!is_v4($ip)) {
+		if (!piawg_is_v4($ip)) {
 			continue;
 		}
 		$since = time();
-		$before = handshake_ts($tun);
-		wg_set_peer($tun, $key, $psk, "$ip:$port", $allowed, $keepalive);
-		if (wait_handshake($tun, $since, $before, 20)) {
+		$before = piawg_handshake_ts($tun);
+		piawg_set_peer($tun, $key, $psk, "$ip:$port", $allowed, $keepalive);
+		if (piawg_wait_handshake($tun, $since, $before, 20)) {
 			config_set_path("installedpackages/wireguard/peers/item/$pi/endpoint", $ip);
 			write_config("pia-wg: $tun moved to AirVPN {$s['public_name']} ({$s['location']})");
 			return ['server_cn' => $s['public_name'], 'server_ip' => $ip, 'server_vip' => '', 'entry' => $entry,
@@ -537,8 +546,8 @@ function refresh_tunnel_airvpn($tun, $c, $exclude = []) {
 		$tried[] = $s['public_name'];
 		logmsg("$tun: no handshake with AirVPN {$s['public_name']} ($ip); trying another server");
 	}
-	if (is_v4($curIp)) {
-		wg_set_peer($tun, $key, $psk, "$curIp:$port", $allowed, $keepalive);
+	if (piawg_is_v4($curIp)) {
+		piawg_set_peer($tun, $key, $psk, "$curIp:$port", $allowed, $keepalive);
 	}
 	throw new Exception("no handshake with AirVPN " . implode(', ', $tried) . "; kept $curIp. If every server fails, "
 		. "check the tunnel's keys or try entry = 1..4 in [$tun]");
@@ -1375,7 +1384,7 @@ function cmd_provision($tun, $ini, $apply) {
 		// 1. AirVPN: keys and address come from the device's .conf; pick the start server.
 		$conf = $p['air'];
 		$priv = $conf['privatekey'];
-		$pub = wg_pubkey($priv);
+		$pub = piawg_pubkey($priv);
 		$psk = $conf['psk'];
 		$r = ['peer_ip' => $conf['address'], 'server_ip' => air_entry_ip($p['server'], $p['entry']),
 			'server_port' => $conf['port'], 'server_key' => $conf['peer_key'],
@@ -1482,7 +1491,7 @@ function cmd_provision($tun, $ini, $apply) {
 		} finally {
 			unlink($tmp);
 		}
-		wg_set_peer($tun, $r['server_key'], $psk, "{$r['server_ip']}:{$r['server_port']}", ['0.0.0.0/0'], $keepalive);
+		piawg_set_peer($tun, $r['server_key'], $psk, "{$r['server_ip']}:{$r['server_port']}", ['0.0.0.0/0'], $keepalive);
 		exec('/sbin/ifconfig ' . escapeshellarg($tun) . ' group WireGuard 2>/dev/null');
 		run('/sbin/ifconfig ' . escapeshellarg($tun) . ' mtu ' . (int)$mtu . ' up');
 	}
