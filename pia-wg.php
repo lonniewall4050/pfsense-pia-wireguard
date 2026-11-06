@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.0.0 - PIA WireGuard key and region manager for pfSense
+ * pia-wg.php v1.1.0 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -9,16 +9,20 @@
  * existing pfSense tunnel when PIA drops the old one.
  *
  * Usage:
+ *   pia-wg.php list airvpn [text] [-l|--loss]
+ *                                   List AirVPN servers (city, load, health); text filters
+ *                                   by city, country code or server name.
  *   pia-wg.php list [text] [-l|--loss]  List PIA regions (id, name, port forwarding).
  *                                   -l adds latency (sorted fastest first); --loss also
  *                                   pings each region's WireGuard server for packet loss.
  *                                   Text 'pf' shows only port-forwarding regions.
  *   pia-wg.php generate <region>    Register a new key in <region> and print a
  *                                   WireGuard config. Changes nothing on pfSense.
- *   pia-wg.php refresh <tun|all>    New key for a configured tunnel, written into
- *                                   pfSense and applied live.
- *   pia-wg.php check                Refresh any configured tunnel whose handshake
- *                                   is stale. Meant for cron.
+ *   pia-wg.php refresh <tun|all>    PIA: new key for a configured tunnel, written into
+ *                                   pfSense and applied live. AirVPN: move the tunnel to
+ *                                   the least-loaded healthy server in its region.
+ *   pia-wg.php check                Refresh/move any configured tunnel whose handshake
+ *                                   is stale or whose gateway stays down. Meant for cron.
  *   pia-wg.php status               Show configured tunnels and handshake age.
  *   pia-wg.php provision <tun> [--apply]
  *                                   Validate a new [tun_wgN] section and show the plan;
@@ -37,11 +41,14 @@
  *   ca.rsa.4096.crt PIA's CA certificate (downloaded automatically if missing).
  *   state.json      last refresh times/results (created automatically).
  *
+ * AirVPN tunnels (provider = airvpn) use keys from AirVPN's Config Generator and the
+ * public server list at https://airvpn.org/api/status/ to choose servers.
+ *
  * PIA's API is undocumented and may change. Based on the calls made by
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.0.0');
+define('VERSION',       '1.1.0');
 define('BASE',          '/root/pia');
 define('CRED',          BASE . '/credentials');
 define('CONF',          BASE . '/pia-wg.ini');
@@ -66,6 +73,7 @@ define('GW_COOLDOWN',   300);   // minimum gap between loss-triggered refreshes 
 define('CA_URL',        'https://raw.githubusercontent.com/pia-foss/manual-connections/master/ca.rsa.4096.crt');
 define('TOKEN_URL',     'https://www.privateinternetaccess.com/api/client/v2/token');
 define('SERVERS_URL',   'https://serverlist.piaservers.net/vpninfo/servers/v6');
+define('AIR_STATUS_URL', 'https://airvpn.org/api/status/');
 
 /* ---------- helpers ---------- */
 
@@ -124,6 +132,11 @@ function load_ini() {
 			}
 		}
 		$ini[$tun] = array_map(function ($v) { return trim($v, " \"'"); }, $c);
+		try {
+			provider_of($ini[$tun]);
+		} catch (Throwable $e) {
+			fail("[$tun]: " . $e->getMessage());
+		}
 	}
 	return $ini;
 }
@@ -239,6 +252,296 @@ function pia_addkey($region, $token, $pub, $exclude_ips = []) {
 		}
 	}
 	throw new Exception("could not register key in {$region['id']} ($last)");
+}
+
+function wg_pubkey($priv) {
+	$p = proc_open([WG, 'pubkey'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+	if (!is_resource($p)) {
+		throw new Exception("could not run wg pubkey");
+	}
+	fwrite($pipes[0], $priv . "\n");
+	fclose($pipes[0]);
+	$pub = trim(stream_get_contents($pipes[1]));
+	fclose($pipes[1]);
+	fclose($pipes[2]);
+	proc_close($p);
+	if (strlen($pub) !== 44) {
+		throw new Exception("could not derive the WireGuard public key (bad private key?)");
+	}
+	return $pub;
+}
+
+/* ---------- providers ---------- */
+
+function provider_of($c) {
+	$p = strtolower(trim($c['provider'] ?? 'pia'));
+	if (!in_array($p, ['pia', 'airvpn'], true)) {
+		throw new Exception("unknown provider '$p' (use pia or airvpn)");
+	}
+	return $p;
+}
+
+function is_air($c) {
+	return provider_of($c) === 'airvpn';
+}
+
+/* ---------- AirVPN ----------
+ * AirVPN WireGuard keys are static: one "device" per tunnel, created in the Client Area,
+ * whose .conf holds the private key, preshared key and tunnel address. pia-wg reads that
+ * file once (provision) and afterwards only moves the peer endpoint between AirVPN servers
+ * that match the tunnel's 'region' (cities, country codes or server names). */
+
+function is_v4($ip) {
+	return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+}
+
+function air_servers() {
+	static $cache = null;
+	if ($cache === null) {
+		$j = json_decode(http(AIR_STATUS_URL), true);
+		if (!isset($j['servers']) || !is_array($j['servers'])) {
+			throw new Exception("could not parse the AirVPN server list");
+		}
+		$cache = $j['servers'];
+	}
+	return $cache;
+}
+
+/* Region spec: comma-separated server names, 2-letter country codes, or (part of) a
+ * city or country name, e.g. "New York City, Los Angeles" or "us" or "Sarin". */
+function air_matches($s, $spec) {
+	foreach (preg_split('/\s*,\s*/', trim($spec), -1, PREG_SPLIT_NO_EMPTY) as $t) {
+		if (strcasecmp($t, $s['public_name'] ?? '') === 0
+			|| (strlen($t) === 2 && strcasecmp($t, $s['country_code'] ?? '') === 0)
+			|| (strlen($t) > 2 && (stripos($s['location'] ?? '', $t) !== false
+				|| strcasecmp($t, $s['country_name'] ?? '') === 0))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function air_entry_ip($s, $entry) {
+	return $s["ip_v4_in$entry"] ?? '';
+}
+
+/* Which AirVPN server and entry IP (1-4) an endpoint (IP or hostname) belongs to. */
+function air_find_endpoint($host) {
+	$ip = is_v4($host) ? $host : gethostbyname($host);
+	foreach (air_servers() as $s) {
+		for ($n = 1; $n <= 4; $n++) {
+			if (($s["ip_v4_in$n"] ?? '') === $ip) {
+				return [$s, $n, $ip];
+			}
+		}
+	}
+	return [null, null, $ip];
+}
+
+/* Entry IP layer to use: 'entry' in the INI, else what the tunnel already uses, else 1. */
+function air_entry($c, $st, $endpoint) {
+	if (!empty($c['entry'])) {
+		return max(1, min(4, (int)$c['entry']));
+	}
+	if (!empty($st['entry'])) {
+		return (int)$st['entry'];
+	}
+	return air_find_endpoint($endpoint)[1] ?: 1;
+}
+
+/* Healthy servers matching a region spec, least loaded first. $exclude: names or IPs. */
+function air_candidates($spec, $exclude = []) {
+	$list = array_filter(air_servers(), function ($s) use ($spec, $exclude) {
+		if (($s['health'] ?? '') !== 'ok' || !air_matches($s, $spec) || in_array($s['public_name'] ?? '', $exclude, true)) {
+			return false;
+		}
+		for ($n = 1; $n <= 4; $n++) {
+			if (in_array($s["ip_v4_in$n"] ?? '-', $exclude, true)) {
+				return false;
+			}
+		}
+		return true;
+	});
+	usort($list, function ($a, $b) { return ($a['currentload'] ?? 100) <=> ($b['currentload'] ?? 100); });
+	return array_values($list);
+}
+
+/* Read a WireGuard .conf from AirVPN's Config Generator (IPv4 parts only). */
+function parse_wg_conf($path) {
+	if ($path === '' || !is_file($path)) {
+		throw new Exception("AirVPN config file '" . $path . "' not found (set config = /root/pia/<name>.conf)");
+	}
+	if ((fileperms($path) & 0077) !== 0) {
+		err("WARNING: $path holds a private key; run: chmod 600 $path");
+	}
+	$sec = '';
+	$c = [];
+	foreach (file($path, FILE_IGNORE_NEW_LINES) as $line) {
+		$line = trim(preg_replace('/[#;].*$/', '', $line));
+		if ($line === '') {
+			continue;
+		}
+		if (preg_match('/^\[(\w+)\]$/', $line, $m)) {
+			$sec = strtolower($m[1]);
+			continue;
+		}
+		$kv = explode('=', $line, 2);
+		if (count($kv) === 2) {
+			$c[$sec][strtolower(trim($kv[0]))] = trim($kv[1]);
+		}
+	}
+	$i = $c['interface'] ?? [];
+	$p = $c['peer'] ?? [];
+	$addr = null;
+	foreach (preg_split('/\s*,\s*/', $i['address'] ?? '') as $a) {
+		if (is_v4(explode('/', $a)[0])) {
+			$addr = explode('/', $a)[0];
+			break;
+		}
+	}
+	$ep = $p['endpoint'] ?? '';
+	$colon = strrpos($ep, ':');
+	$host = $colon === false ? $ep : trim(substr($ep, 0, $colon), '[]');
+	$port = $colon === false ? 1637 : (int)substr($ep, $colon + 1);
+	$missing = [];
+	foreach (['PrivateKey' => $i['privatekey'] ?? '', 'Address (IPv4)' => $addr, 'peer PublicKey' => $p['publickey'] ?? '', 'Endpoint' => $host] as $k => $v) {
+		if (empty($v)) {
+			$missing[] = $k;
+		}
+	}
+	if ($missing) {
+		throw new Exception("$path is missing " . implode(', ', $missing) . " - is it an AirVPN WireGuard config?");
+	}
+	return [
+		'privatekey' => $i['privatekey'],
+		'address'    => $addr,
+		'mtu'        => (int)($i['mtu'] ?? 0) ?: 1320,
+		'peer_key'   => $p['publickey'],
+		'psk'        => $p['presharedkey'] ?? '',
+		'host'       => $host,
+		'port'       => $port ?: 1637,
+		'keepalive'  => (string)((int)($p['persistentkeepalive'] ?? 0) ?: 15),
+	];
+}
+
+/* AirVPN hands out a single /32. pfSense needs a gateway on the interface subnet, so the
+ * tunnel uses a /31 and the other address of the pair as gateway. WireGuard routes by key,
+ * not next hop, so the gateway address only has to be unique. */
+function air_gateway($ip) {
+	$l = ip2long($ip);
+	return long2ip(($l & 1) ? $l - 1 : $l + 1);
+}
+
+function handshake_ts($tun) {
+	exec(WG . ' show ' . escapeshellarg($tun) . ' latest-handshakes 2>/dev/null', $o, $rc);
+	return ($rc === 0 && $o) ? (int)(preg_split('/\s+/', trim($o[0]))[1] ?? 0) : null;
+}
+
+/* Wait for a handshake newer than both $since and the handshake seen before the change. */
+function wait_handshake($tun, $since, $before, $secs) {
+	for ($i = 0; $i <= $secs; $i += 2) {
+		$ts = handshake_ts($tun);
+		if ($ts !== null && $ts >= $since && $ts > (int)$before) {
+			return true;
+		}
+		sleep(2);
+	}
+	return false;
+}
+
+/* Re-create the peer so WireGuard drops the old session and handshakes at once. */
+function wg_set_peer($tun, $key, $psk, $endpoint, $allowed, $keepalive) {
+	exec(WG . ' set ' . escapeshellarg($tun) . ' peer ' . escapeshellarg($key) . ' remove 2>&1');
+	$cmd = WG . ' set ' . escapeshellarg($tun) . ' peer ' . escapeshellarg($key)
+		. ' endpoint ' . escapeshellarg($endpoint)
+		. ' allowed-ips ' . escapeshellarg(implode(',', $allowed))
+		. ' persistent-keepalive ' . escapeshellarg((string)$keepalive);
+	$tmp = null;
+	if ($psk !== '') {
+		$tmp = tempnam(BASE, 'k');
+		chmod($tmp, 0600);
+		file_put_contents($tmp, $psk . "\n");
+		$cmd .= ' preshared-key ' . escapeshellarg($tmp);
+	}
+	try {
+		run($cmd);
+	} finally {
+		if ($tmp) {
+			unlink($tmp);
+		}
+	}
+}
+
+/* Find a configured tunnel's single peer. Returns [peer index, peer, allowed IPs]. */
+function wg_locate($tun, $c) {
+	$tunnels = config_get_path('installedpackages/wireguard/tunnels/item', []);
+	if (index_by($tunnels, 'name', $tun) === null) {
+		throw new Exception("$tun not found under VPN > WireGuard > Tunnels");
+	}
+	$peers = config_get_path('installedpackages/wireguard/peers/item', []);
+	$pis = array_keys(array_filter($peers, function ($p) use ($tun) { return ($p['tun'] ?? '') === $tun; }));
+	if (count($pis) !== 1) {
+		throw new Exception("expected exactly 1 peer on $tun, found " . count($pis));
+	}
+	if (config_get_path("interfaces/{$c['interface']}/if") !== $tun) {
+		throw new Exception("interface '{$c['interface']}' is not assigned to $tun (check 'interface' in " . CONF . ")");
+	}
+	$peer = $peers[$pis[0]];
+	$rows = $peer['allowedips']['row'] ?? [];
+	if (isset($rows['address'])) {
+		$rows = [$rows];
+	}
+	$allowed = [];
+	foreach ($rows as $row) {
+		$allowed[] = "{$row['address']}/{$row['mask']}";
+	}
+	return [$pis[0], $peer, $allowed ?: ['0.0.0.0/0']];
+}
+
+/* Move an AirVPN tunnel to the least-loaded healthy server in its region (keys stay the
+ * same). Each candidate must complete a handshake; if none does, the old endpoint is restored. */
+function refresh_tunnel_airvpn($tun, $c, $exclude = []) {
+	pfsense_includes();
+	[$pi, $peer, $allowed] = wg_locate($tun, $c);
+	$key = $peer['publickey'] ?? '';
+	$psk = $peer['presharedkey'] ?? '';
+	$port = ($peer['port'] ?? '') ?: '1637';
+	$keepalive = ($peer['persistentkeepalive'] ?? '') ?: '15';
+	$curIp = $peer['endpoint'] ?? '';
+	$state = load_state();
+	$entry = air_entry($c, $state[$tun] ?? [], $curIp);
+	[$curSrv] = air_find_endpoint($curIp);
+	$skip = $exclude;
+	if ($curSrv) {
+		$skip[] = $curSrv['public_name'];
+	}
+	$cands = air_candidates($c['region'], $skip);
+	if (!$cands) {
+		throw new Exception("no other healthy AirVPN server matches region '{$c['region']}'");
+	}
+	$tried = [];
+	foreach (array_slice($cands, 0, 3) as $s) {
+		$ip = air_entry_ip($s, $entry);
+		if (!is_v4($ip)) {
+			continue;
+		}
+		$since = time();
+		$before = handshake_ts($tun);
+		wg_set_peer($tun, $key, $psk, "$ip:$port", $allowed, $keepalive);
+		if (wait_handshake($tun, $since, $before, 20)) {
+			config_set_path("installedpackages/wireguard/peers/item/$pi/endpoint", $ip);
+			write_config("pia-wg: $tun moved to AirVPN {$s['public_name']} ({$s['location']})");
+			return ['server_cn' => $s['public_name'], 'server_ip' => $ip, 'server_vip' => '', 'entry' => $entry,
+				'summary' => "$tun -> AirVPN {$s['public_name']} ({$s['location']}, load {$s['currentload']}%) $ip:$port"];
+		}
+		$tried[] = $s['public_name'];
+		logmsg("$tun: no handshake with AirVPN {$s['public_name']} ($ip); trying another server");
+	}
+	if (is_v4($curIp)) {
+		wg_set_peer($tun, $key, $psk, "$curIp:$port", $allowed, $keepalive);
+	}
+	throw new Exception("no handshake with AirVPN " . implode(', ', $tried) . "; kept $curIp. If every server fails, "
+		. "check the tunnel's keys or try entry = 1..4 in [$tun]");
 }
 
 /* ---------- pfSense ---------- */
@@ -434,7 +737,7 @@ function ensure_vip_route($tun, $vip) {
 }
 
 function pf_alias_name($tun, $c) {
-	return $c['pf_alias'] ?? ('PIA_PF_' . strtoupper(preg_replace('/[^A-Za-z0-9_]/', '_', $tun)));
+	return $c['pf_alias'] ?? ((is_air($c) ? 'AIR_PF_' : 'PIA_PF_') .strtoupper(preg_replace('/[^A-Za-z0-9_]/', '_', $tun)));
 }
 
 /* Create or update a pfSense port alias holding the forwarded port, then reload rules. */
@@ -444,7 +747,7 @@ function set_port_alias($name, $port, $tun) {
 	$i = index_by($aliases, 'name', $name);
 	if ($i === null) {
 		$aliases[] = ['name' => $name, 'type' => 'port', 'address' => (string)$port,
-			'descr' => "PIA forwarded port for $tun (managed by pia-wg)", 'detail' => 'PIA forwarded port'];
+			'descr' => "VPN forwarded port for $tun (managed by pia-wg)", 'detail' => 'VPN forwarded port'];
 	} else {
 		$aliases[$i]['type'] = 'port';
 		$aliases[$i]['address'] = (string)$port;
@@ -639,84 +942,94 @@ function cmd_pf($ini, $only = '', $auto = false) {
 			if ($age === null || $age > STALE_SECS) {
 				throw new Exception("tunnel is down (handshake " . ($age === null ? 'none' : "{$age}s ago") . "); waiting for refresh");
 			}
-			// PIA's port-forwarding API needs the server name and VIP, which only addKey returns.
-			$eo = [];
-			exec(WG . ' show ' . escapeshellarg($tun) . ' endpoints 2>/dev/null', $eo);
-			$endpointIp = explode(':', preg_split('/\s+/', trim($eo[0] ?? ''))[1] ?? '')[0];
-			if (empty($st['server']['vip']) || ($st['server']['ip'] ?? '') !== $endpointIp) {
-				logmsg("$tun: learning server details for port forwarding (one key refresh)");
-				$refresh = cmd_refresh($tun, $ini, $auto);
-				if ($refresh !== 0) {
-					throw new Exception("refresh failed; see above");
+			if (is_air($c)) {
+				// AirVPN ports are reserved once in the Client Area and never change.
+				$port = (int)($c['pf_port'] ?? 0);
+				if ($port < 1 || $port > 65535) {
+					throw new Exception("set pf_port = <port reserved at airvpn.org/ports for this device> in [$tun]");
 				}
-				$state = load_state();
-				$st = $state[$tun];
-				$ip = config_get_path("interfaces/{$c['interface']}/ipaddr");
-			}
-			$srv = $st['server'];
-			if (empty($srv['vip'])) {
-				throw new Exception("PIA did not return a server VIP for $tun; run: pia-wg.php refresh $tun");
-			}
-			if (!empty($st['pf_route']) && $st['pf_route'] !== $srv['vip']) {
-				exec('/sbin/route -q delete -host ' . escapeshellarg($st['pf_route']) . ' 2>/dev/null');
-			}
-			ensure_vip_route($tun, $srv['vip']);
-			$st['pf_route'] = $srv['vip'];
-
-			// A signature is valid for about two months; renew a day before it expires.
-			if (empty($st['pf_signature']) || ($st['pf_expires'] ?? 0) < time() + 86400) {
-				ensure_ca();
-				$region = find_region(pia_regions(), $c['region']);
-				if (empty($region['port_forward'])) {
-					throw new Exception("region {$c['region']} does not support port forwarding");
-				}
-				for ($try = 1; ; $try++) {
-					try {
-						$j = pf_request($srv, 'getSignature', ['token' => pia_token()], $ip);
-						break;
-					} catch (Throwable $e) {
-						// Some PIA servers don't run the port-forwarding service; move to another one.
-						if ($try >= 3 || !preg_match('/refused|Failed to connect/i', $e->getMessage())) {
-							throw $e;
-						}
-						$st['pf_bad_servers'] = array_slice(array_values(array_unique(array_merge($st['pf_bad_servers'] ?? [], [$srv['ip']]))), -20);
-						$state = load_state();
-						$state[$tun]['pf_bad_servers'] = $st['pf_bad_servers'];
-						save_state($state);
-						logmsg("$tun: {$srv['cn']} refuses port forwarding; switching to another {$c['region']} server");
-						if (cmd_refresh($tun, $ini, $auto, $st['pf_bad_servers']) !== 0) {
-							throw new Exception("refresh failed; see above");
-						}
-						$state = load_state();
-						$st = array_merge($st, $state[$tun]);
-						$srv = $st['server'];
-						$ip = config_get_path("interfaces/{$c['interface']}/ipaddr");
-						for ($w = 0; $w < 10 && (handshake_age($tun) ?? PHP_INT_MAX) > STALE_SECS; $w++) {
-							sleep(2);
-						}
-						ensure_vip_route($tun, $srv['vip']);
-						$st['pf_route'] = $srv['vip'];
+				$st['pf_port'] = $port;
+				$st['pf_last_bind'] = time();
+			} else {
+				// PIA's port-forwarding API needs the server name and VIP, which only addKey returns.
+				$eo = [];
+				exec(WG . ' show ' . escapeshellarg($tun) . ' endpoints 2>/dev/null', $eo);
+				$endpointIp = explode(':', preg_split('/\s+/', trim($eo[0] ?? ''))[1] ?? '')[0];
+				if (empty($st['server']['vip']) || ($st['server']['ip'] ?? '') !== $endpointIp) {
+					logmsg("$tun: learning server details for port forwarding (one key refresh)");
+					$refresh = cmd_refresh($tun, $ini, $auto);
+					if ($refresh !== 0) {
+						throw new Exception("refresh failed; see above");
 					}
+					$state = load_state();
+					$st = $state[$tun];
+					$ip = config_get_path("interfaces/{$c['interface']}/ipaddr");
 				}
-				$payload = json_decode(base64_decode($j['payload']), true);
-				if (empty($payload['port'])) {
-					throw new Exception("PIA getSignature returned no port");
+				$srv = $st['server'];
+				if (empty($srv['vip'])) {
+					throw new Exception("PIA did not return a server VIP for $tun; run: pia-wg.php refresh $tun");
 				}
-				$st['pf_payload'] = $j['payload'];
-				$st['pf_signature'] = $j['signature'];
-				$st['pf_port'] = (int)$payload['port'];
-				$st['pf_expires'] = strtotime($payload['expires_at'] ?? '+59 days') ?: time() + 59 * 86400;
-				logmsg("$tun: PIA assigned forwarded port {$st['pf_port']}");
-			}
+				if (!empty($st['pf_route']) && $st['pf_route'] !== $srv['vip']) {
+					exec('/sbin/route -q delete -host ' . escapeshellarg($st['pf_route']) . ' 2>/dev/null');
+				}
+				ensure_vip_route($tun, $srv['vip']);
+				$st['pf_route'] = $srv['vip'];
 
-			// bindPort must be repeated at least every 15 minutes (cron runs check every 5).
-			try {
-				pf_request($srv, 'bindPort', ['payload' => $st['pf_payload'], 'signature' => $st['pf_signature']], $ip);
-			} catch (Throwable $e) {
-				unset($st['pf_signature']);  // get a fresh signature next run
-				throw $e;
+				// A signature is valid for about two months; renew a day before it expires.
+				if (empty($st['pf_signature']) || ($st['pf_expires'] ?? 0) < time() + 86400) {
+					ensure_ca();
+					$region = find_region(pia_regions(), $c['region']);
+					if (empty($region['port_forward'])) {
+						throw new Exception("region {$c['region']} does not support port forwarding");
+					}
+					for ($try = 1; ; $try++) {
+						try {
+							$j = pf_request($srv, 'getSignature', ['token' => pia_token()], $ip);
+							break;
+						} catch (Throwable $e) {
+							// Some PIA servers don't run the port-forwarding service; move to another one.
+							if ($try >= 3 || !preg_match('/refused|Failed to connect/i', $e->getMessage())) {
+								throw $e;
+							}
+							$st['pf_bad_servers'] = array_slice(array_values(array_unique(array_merge($st['pf_bad_servers'] ?? [], [$srv['ip']]))), -20);
+							$state = load_state();
+							$state[$tun]['pf_bad_servers'] = $st['pf_bad_servers'];
+							save_state($state);
+							logmsg("$tun: {$srv['cn']} refuses port forwarding; switching to another {$c['region']} server");
+							if (cmd_refresh($tun, $ini, $auto, $st['pf_bad_servers']) !== 0) {
+								throw new Exception("refresh failed; see above");
+							}
+							$state = load_state();
+							$st = array_merge($st, $state[$tun]);
+							$srv = $st['server'];
+							$ip = config_get_path("interfaces/{$c['interface']}/ipaddr");
+							for ($w = 0; $w < 10 && (handshake_age($tun) ?? PHP_INT_MAX) > STALE_SECS; $w++) {
+								sleep(2);
+							}
+							ensure_vip_route($tun, $srv['vip']);
+							$st['pf_route'] = $srv['vip'];
+						}
+					}
+					$payload = json_decode(base64_decode($j['payload']), true);
+					if (empty($payload['port'])) {
+						throw new Exception("PIA getSignature returned no port");
+					}
+					$st['pf_payload'] = $j['payload'];
+					$st['pf_signature'] = $j['signature'];
+					$st['pf_port'] = (int)$payload['port'];
+					$st['pf_expires'] = strtotime($payload['expires_at'] ?? '+59 days') ?: time() + 59 * 86400;
+					logmsg("$tun: PIA assigned forwarded port {$st['pf_port']}");
+				}
+
+				// bindPort must be repeated at least every 15 minutes (cron runs check every 5).
+				try {
+					pf_request($srv, 'bindPort', ['payload' => $st['pf_payload'], 'signature' => $st['pf_signature']], $ip);
+				} catch (Throwable $e) {
+					unset($st['pf_signature']);  // get a fresh signature next run
+					throw $e;
+				}
+				$st['pf_last_bind'] = time();
 			}
-			$st['pf_last_bind'] = time();
 
 			if (($st['pf_applied'] ?? 0) !== $st['pf_port']) {
 				$alias = pf_alias_name($tun, $c);
@@ -734,7 +1047,9 @@ function cmd_pf($ini, $only = '', $auto = false) {
 			$st['pf_result'] = 'ok';
 			unset($st['pf_error']);
 			if (!$auto) {
-				out("$tun: port {$st['pf_port']} is forwarded and bound on {$srv['cn']} (alias " . pf_alias_name($tun, $c)
+				out(is_air($c)
+					? "$tun: AirVPN port {$st['pf_port']} (alias " . pf_alias_name($tun, $c) . " is current)"
+					: "$tun: port {$st['pf_port']} is forwarded and bound on {$srv['cn']} (alias " . pf_alias_name($tun, $c)
 					. " is current; signature valid until " . date('Y-m-d', $st['pf_expires']) . ")");
 			}
 		} catch (Throwable $e) {
@@ -785,26 +1100,63 @@ function provision_plan($tun, $c, $ini, $regions) {
 			$e[] = "$tun already exists under VPN > WireGuard (use refresh, not provision)";
 		}
 	}
-	// Region
-	$region = null;
-	foreach ($regions as $r) {
-		if ($r['id'] === $c['region']) {
-			$region = $r;
+	// Region (PIA region id, or AirVPN cities/countries/servers) and provider details
+	if (is_air($c)) {
+		try {
+			$conf = parse_wg_conf($c['config'] ?? '');
+			$p['air'] = $conf;
+			$cands = air_candidates($c['region']);
+			if (!$cands) {
+				$e[] = "no healthy AirVPN server matches region '{$c['region']}' (run: pia-wg.php list airvpn)";
+			} else {
+				$p['server'] = $cands[0];
+				$p['server_count'] = count($cands);
+			}
+			$entry = !empty($c['entry']) ? max(1, min(4, (int)$c['entry'])) : (air_find_endpoint($conf['host'])[1] ?: 1);
+			$p['entry'] = $entry;
+			if ($clash = overlaps_other_interface($conf['address'], 31, $c['interface'])) {
+				$e[] = "address {$conf['address']} overlaps interface '$clash'";
+			}
+			foreach (config_get_path('interfaces', []) as $k => $ifc) {
+				if (($ifc['ipaddr'] ?? '') === $conf['address']) {
+					$e[] = "address {$conf['address']} is already used by $k - create a separate device for each tunnel in AirVPN's Client Area";
+				}
+			}
+			foreach (config_get_path('installedpackages/wireguard/tunnels/item', []) as $t) {
+				if (($t['privatekey'] ?? '') === $conf['privatekey']) {
+					$e[] = "this config's key is already used by {$t['name']} - each tunnel needs its own AirVPN device";
+				}
+			}
+		} catch (Throwable $ex) {
+			$e[] = $ex->getMessage();
 		}
-	}
-	if (!$region) {
-		$e[] = "region '{$c['region']}' does not exist (run: pia-wg.php list " . explode('_', $c['region'])[0] . ")";
+		if (strtolower($c['port_forward'] ?? '') === 'yes') {
+			$pp = (int)($c['pf_port'] ?? 0);
+			if ($pp < 1 || $pp > 65535) {
+				$e[] = "port_forward = yes needs pf_port = <port reserved at airvpn.org/ports>";
+			}
+		}
 	} else {
-		if (empty($region['servers']['wg'])) {
-			$e[] = "region {$c['region']} has no WireGuard servers";
+		$region = null;
+		foreach ($regions as $r) {
+			if ($r['id'] === $c['region']) {
+				$region = $r;
+			}
 		}
-		if (!empty($region['offline'])) {
-			$e[] = "region {$c['region']} is currently offline";
+		if (!$region) {
+			$e[] = "region '{$c['region']}' does not exist (run: pia-wg.php list " . explode('_', $c['region'])[0] . ")";
+		} else {
+			if (empty($region['servers']['wg'])) {
+				$e[] = "region {$c['region']} has no WireGuard servers";
+			}
+			if (!empty($region['offline'])) {
+				$e[] = "region {$c['region']} is currently offline";
+			}
+			if (strtolower($c['port_forward'] ?? '') === 'yes' && empty($region['port_forward'])) {
+				$e[] = "region {$c['region']} does not support port forwarding";
+			}
+			$p['region'] = $region;
 		}
-		if (strtolower($c['port_forward'] ?? '') === 'yes' && empty($region['port_forward'])) {
-			$e[] = "region {$c['region']} does not support port forwarding";
-		}
-		$p['region'] = $region;
 	}
 	// Interface key
 	$ifkey = $c['interface'];
@@ -966,14 +1318,32 @@ function cmd_provision($tun, $ini, $apply) {
 		fail("no [$tun] section in " . CONF);
 	}
 	$c = $ini[$tun];
-	ensure_ca();
-	[$e, $w, $p] = provision_plan($tun, $c, $ini, pia_regions());
+	$air = is_air($c);
+	if ($air) {
+		[$e, $w, $p] = provision_plan($tun, $c, $ini, []);
+		$mtu = (int)($p['air']['mtu'] ?? 1320);
+		$mask = 31;
+		$keepalive = $p['air']['keepalive'] ?? '15';
+	} else {
+		ensure_ca();
+		[$e, $w, $p] = provision_plan($tun, $c, $ini, pia_regions());
+		$mtu = 1420;
+		$mask = 24;
+		$keepalive = '25';
+	}
+	$mss = $mtu - 40;
 	out("Plan for $tun:");
+	if (!empty($p['server'])) {
+		$s = $p['server'];
+		out("  provider     AirVPN, start on {$s['public_name']} ({$s['location']}, load {$s['currentload']}%), "
+			. "entry IP {$p['entry']}; {$p['server_count']} server(s) match '{$c['region']}'");
+		out("  keys         from {$c['config']}, address {$p['air']['address']}/31");
+	}
 	if (isset($p['region'])) {
 		out("  region       {$c['region']} ({$p['region']['name']}), port forwarding " . (!empty($p['region']['port_forward']) ? 'supported' : 'not supported'));
 	}
-	out("  tunnel       $tun, listen port {$p['listenport']}, MTU 1420, 1 peer (0.0.0.0/0, keepalive 25)");
-	out("  interface    {$p['ifkey']} named {$p['descr']}, /24, MTU 1420, MSS 1380");
+	out("  tunnel       $tun, listen port {$p['listenport']}, MTU $mtu, 1 peer (0.0.0.0/0, keepalive $keepalive)");
+	out("  interface    {$p['ifkey']} named {$p['descr']}, /$mask, MTU $mtu, MSS $mss");
 	out("  gateway      {$c['gateway']}, monitor " . ($p['monitor'] ?? '?'));
 	if ($p['group'] !== '') {
 		out("  group        add to {$p['group']} as tier " . ($p['tier'] ?? '?'));
@@ -1001,40 +1371,55 @@ function cmd_provision($tun, $ini, $apply) {
 		return 0;
 	}
 
-	// 1. Register a key with PIA (retry if the address overlaps a local subnet).
-	$token = pia_token();
-	$tried = [];
-	for ($i = 1; ; $i++) {
-		[$priv, $pub] = wg_keypair();
-		$r = pia_addkey($p['region'], $token, $pub, $tried);
-		if (!($clash = overlaps_other_interface($r['peer_ip'], 24, $p['ifkey']))) {
-			break;
+	if ($air) {
+		// 1. AirVPN: keys and address come from the device's .conf; pick the start server.
+		$conf = $p['air'];
+		$priv = $conf['privatekey'];
+		$pub = wg_pubkey($priv);
+		$psk = $conf['psk'];
+		$r = ['peer_ip' => $conf['address'], 'server_ip' => air_entry_ip($p['server'], $p['entry']),
+			'server_port' => $conf['port'], 'server_key' => $conf['peer_key'],
+			'server_cn' => $p['server']['public_name'], 'server_vip' => ''];
+		$gwip = air_gateway($conf['address']);
+		$gwdescr = "AirVPN {$c['region']} (pia-wg)";
+	} else {
+		// 1. Register a key with PIA (retry if the address overlaps a local subnet).
+		$token = pia_token();
+		$tried = [];
+		for ($i = 1; ; $i++) {
+			[$priv, $pub] = wg_keypair();
+			$r = pia_addkey($p['region'], $token, $pub, $tried);
+			if (!($clash = overlaps_other_interface($r['peer_ip'], 24, $p['ifkey']))) {
+				break;
+			}
+			$tried[] = $r['server_ip'];
+			if ($i >= 3) {
+				fail("PIA keeps assigning addresses that overlap '$clash'; try again later");
+			}
 		}
-		$tried[] = $r['server_ip'];
-		if ($i >= 3) {
-			fail("PIA keeps assigning addresses that overlap '$clash'; try again later");
-		}
+		$gwip = pick_gateway($r['peer_ip'], 24, $r);
+		$psk = '';
+		$gwdescr = "PIA {$c['region']} (pia-wg)";
+		logmsg("$tun: registered with {$r['server_cn']} ({$r['server_ip']}), address {$r['peer_ip']}/24");
 	}
-	$gwip = pick_gateway($r['peer_ip'], 24, $r);
-	logmsg("$tun: registered with {$r['server_cn']} ({$r['server_ip']}), address {$r['peer_ip']}/24");
 
 	// 2. Write everything into config.xml in one revision.
 	$tunnels = as_list(config_get_path('installedpackages/wireguard/tunnels/item', []));
 	$tunnels[] = ['name' => $tun, 'enabled' => 'yes', 'descr' => $p['descr'], 'listenport' => (string)$p['listenport'],
-		'privatekey' => $priv, 'publickey' => $pub, 'mtu' => '1420'];
+		'privatekey' => $priv, 'publickey' => $pub, 'mtu' => (string)$mtu];
 	config_set_path('installedpackages/wireguard/tunnels/item', $tunnels);
 	$peers = as_list(config_get_path('installedpackages/wireguard/peers/item', []));
 	$peers[] = ['enabled' => 'yes', 'tun' => $tun, 'descr' => "{$p['descr']}_PEER1",
-		'endpoint' => $r['server_ip'], 'port' => (string)$r['server_port'], 'persistentkeepalive' => '25',
-		'publickey' => $r['server_key'], 'presharedkey' => '',
+		'endpoint' => $r['server_ip'], 'port' => (string)$r['server_port'], 'persistentkeepalive' => (string)$keepalive,
+		'publickey' => $r['server_key'], 'presharedkey' => $psk,
 		'allowedips' => ['row' => [['address' => '0.0.0.0', 'mask' => '0', 'descr' => '']]]];
 	config_set_path('installedpackages/wireguard/peers/item', $peers);
 	config_set_path("interfaces/{$p['ifkey']}", ['descr' => $p['descr'], 'if' => $tun, 'enable' => '',
-		'ipaddr' => $r['peer_ip'], 'subnet' => '24', 'gateway' => $c['gateway'], 'mtu' => '1420', 'mss' => '1380',
+		'ipaddr' => $r['peer_ip'], 'subnet' => (string)$mask, 'gateway' => $c['gateway'], 'mtu' => (string)$mtu, 'mss' => (string)$mss,
 		'spoofmac' => '']);
 	$gws = as_list(config_get_path('gateways/gateway_item', []));
 	$gws[] = ['interface' => $p['ifkey'], 'gateway' => $gwip, 'name' => $c['gateway'], 'weight' => '1',
-		'ipprotocol' => 'inet', 'descr' => "PIA {$c['region']} (pia-wg)", 'monitor' => $p['monitor']];
+		'ipprotocol' => 'inet', 'descr' => $gwdescr, 'monitor' => $p['monitor']];
 	config_set_path('gateways/gateway_item', $gws);
 	if ($p['group'] !== '') {
 		$groups = as_list(config_get_path('gateways/gateway_group', []));
@@ -1067,7 +1452,7 @@ function cmd_provision($tun, $ini, $apply) {
 	foreach ($natFix as $x) {
 		out("$tun: outbound NAT: added - $x");
 	}
-	write_config("pia-wg: provision $tun ({$c['region']}) as {$p['descr']}");
+	write_config("pia-wg: provision $tun (" . ($air ? 'AirVPN ' : '') . "{$c['region']}) as {$p['descr']}");
 
 	// 3. Bring it up: tunnel, interface, routes, gateway monitoring, firewall.
 	$wginc = '/usr/local/pkg/wireguard/includes/wg.inc';
@@ -1093,15 +1478,13 @@ function cmd_provision($tun, $ini, $apply) {
 		file_put_contents($tmp, $priv . "\n");
 		try {
 			run(WG . ' set ' . escapeshellarg($tun) . ' listen-port ' . (int)$p['listenport']
-				. ' private-key ' . escapeshellarg($tmp)
-				. ' peer ' . escapeshellarg($r['server_key'])
-				. ' endpoint ' . escapeshellarg("{$r['server_ip']}:{$r['server_port']}")
-				. ' allowed-ips 0.0.0.0/0 persistent-keepalive 25');
+				. ' private-key ' . escapeshellarg($tmp));
 		} finally {
 			unlink($tmp);
 		}
+		wg_set_peer($tun, $r['server_key'], $psk, "{$r['server_ip']}:{$r['server_port']}", ['0.0.0.0/0'], $keepalive);
 		exec('/sbin/ifconfig ' . escapeshellarg($tun) . ' group WireGuard 2>/dev/null');
-		run('/sbin/ifconfig ' . escapeshellarg($tun) . ' mtu 1420 up');
+		run('/sbin/ifconfig ' . escapeshellarg($tun) . ' mtu ' . (int)$mtu . ' up');
 	}
 	interface_configure($p['ifkey']);
 	system_routing_configure();
@@ -1115,6 +1498,9 @@ function cmd_provision($tun, $ini, $apply) {
 
 	$state = load_state();
 	$state[$tun]['server'] = ['cn' => $r['server_cn'], 'vip' => $r['server_vip'] ?? '', 'ip' => $r['server_ip']];
+	if ($air) {
+		$state[$tun]['entry'] = $p['entry'];
+	}
 	$state[$tun]['result'] = 'ok';
 	$state[$tun]['last_attempt'] = $state[$tun]['last_ok'] = time();
 	save_state($state);
@@ -1286,7 +1672,64 @@ function measure_loss($targets, $count = 10) {
 	return $out;
 }
 
+/* AirVPN servers: name, city, load and health, optionally latency/loss from pfSense. */
+function cmd_list_air($args) {
+	$filter = '';
+	$latency = $loss = false;
+	foreach ($args as $a) {
+		if ($a === '--latency' || $a === '-l') {
+			$latency = true;
+		} elseif ($a === '--loss') {
+			$latency = $loss = true;
+		} else {
+			$filter = $a;
+		}
+	}
+	$rows = [];
+	foreach (air_servers() as $s) {
+		if ($filter === '' || air_matches($s, $filter)) {
+			$rows[$s['public_name']] = $s;
+		}
+	}
+	uasort($rows, function ($a, $b) {
+		return [$a['country_code'] ?? '', $a['location'] ?? '', $a['currentload'] ?? 0]
+			<=> [$b['country_code'] ?? '', $b['location'] ?? '', $b['currentload'] ?? 0];
+	});
+	$ips = array_filter(array_map(function ($s) { return $s['ip_v4_in1'] ?? null; }, $rows));
+	if ($latency) {
+		err("Measuring latency to " . count($rows) . " AirVPN servers from pfSense (over the WAN)...");
+		$lat = measure_latency($ips);
+		uasort($rows, function ($a, $b) use ($lat) {
+			return ($lat[$a['public_name']] ?? PHP_INT_MAX) <=> ($lat[$b['public_name']] ?? PHP_INT_MAX);
+		});
+	}
+	if ($loss) {
+		err("Measuring packet loss (10 pings per server)...");
+		$lossv = measure_loss($ips);
+	}
+	out(sprintf("%-14s %-28s %-3s %5s %6s %-8s", 'SERVER', 'LOCATION', 'CC', 'LOAD', 'USERS', 'HEALTH')
+		. ($latency ? sprintf(" %8s", 'LATENCY') : '') . ($loss ? sprintf(" %6s", 'LOSS') : ''));
+	foreach ($rows as $n => $s) {
+		$line = sprintf("%-14s %-28s %-3s %4d%% %6d %-8s", $n, substr($s['location'] ?? '', 0, 28),
+			strtoupper($s['country_code'] ?? ''), (int)($s['currentload'] ?? 0), (int)($s['users'] ?? 0), $s['health'] ?? '?');
+		if ($latency) {
+			$line .= sprintf(" %8s", isset($lat[$n]) ? "{$lat[$n]} ms" : 'timeout');
+		}
+		if ($loss) {
+			$line .= sprintf(" %6s", isset($lossv[$n]) ? rtrim(rtrim(number_format($lossv[$n], 1), '0'), '.') . '%' : '-');
+		}
+		out($line);
+	}
+	if (!$rows) {
+		out("No AirVPN servers match '$filter'.");
+	}
+}
+
 function cmd_list($args) {
+	if (in_array($args[0] ?? '', ['airvpn', '--airvpn'], true)) {
+		cmd_list_air(array_slice($args, 1));
+		return;
+	}
 	$filter = '';
 	$latency = $loss = false;
 	foreach ($args as $a) {
@@ -1348,6 +1791,10 @@ function cmd_list($args) {
 }
 
 function cmd_generate($regionId) {
+	if (strtolower($regionId) === 'airvpn') {
+		fail("AirVPN keys come from its Client Area: create a device, download its WireGuard config with the "
+			. "Config Generator, save it in " . BASE . " and run: pia-wg.php provision <tun_wgN>");
+	}
 	ensure_ca();
 	$token = pia_token();
 	$region = find_region(pia_regions(), $regionId);
@@ -1380,22 +1827,31 @@ function cmd_refresh($which, $ini, $auto = false, $exclude = [], $reason = '') {
 		}
 		$prev = $state[$tun]['result'] ?? '';
 		$state[$tun]['last_attempt'] = time();
+		$air = is_air($ini[$tun]);
 		try {
-			// Tunnels that forward ports avoid servers already seen refusing port forwarding.
-			$avoid = array_merge($exclude, strtolower($ini[$tun]['port_forward'] ?? '') === 'yes'
-				? ($state[$tun]['pf_bad_servers'] ?? []) : []);
-			$r = refresh_tunnel($tun, $ini[$tun], $avoid);
+			if ($air) {
+				$r = refresh_tunnel_airvpn($tun, $ini[$tun], $exclude);
+				$state[$tun]['entry'] = $r['entry'];
+			} else {
+				// Tunnels that forward ports avoid servers already seen refusing port forwarding.
+				$avoid = array_merge($exclude, strtolower($ini[$tun]['port_forward'] ?? '') === 'yes'
+					? ($state[$tun]['pf_bad_servers'] ?? []) : []);
+				$r = refresh_tunnel($tun, $ini[$tun], $avoid);
+				foreach (['pf_payload', 'pf_signature', 'pf_port', 'pf_expires'] as $k) {
+					unset($state[$tun][$k]);          // new PIA server = new forwarded port
+				}
+			}
 			$summary = $r['summary'];
 			$state[$tun]['server'] = ['cn' => $r['server_cn'], 'vip' => $r['server_vip'] ?? '', 'ip' => $r['server_ip']];
-			foreach (['pf_payload', 'pf_signature', 'pf_port', 'pf_expires'] as $k) {
-				unset($state[$tun][$k]);          // new server = new forwarded port
-			}
 			$state[$tun]['result'] = 'ok';
 			$state[$tun]['last_ok'] = time();
 			$state[$tun]['summary'] = $summary;
-			logmsg("refreshed $summary");
+			logmsg(($air ? 'moved ' : 'refreshed ') . $summary);
 			if ($auto) {
-				notify_all_remote("pia-wg: " . ($reason !== '' ? $reason : "PIA dropped the key for $tun") . "; new key registered. $summary");
+				$why = $air
+					? ($reason !== '' ? $reason : "$tun stopped handshaking; moved to another AirVPN server")
+					: ($reason !== '' ? $reason : "PIA dropped the key for $tun") . "; new key registered";
+				notify_all_remote("pia-wg: $why. $summary");
 			}
 		} catch (Throwable $e) {
 			$state[$tun]['result'] = 'fail';
@@ -1482,9 +1938,11 @@ function cmd_status($ini) {
 	foreach ($ini as $tun => $c) {
 		$age = handshake_age($tun);
 		$hs = $age === null ? 'not running' : ($age === PHP_INT_MAX ? 'never' : "{$age}s ago");
-		out("$tun  region={$c['region']}  interface={$c['interface']}  gateway={$c['gateway']}  handshake=$hs");
+		$srv = $state[$tun]['server']['cn'] ?? '';
+		out("$tun  " . (is_air($c) ? 'provider=airvpn  ' : '') . "region={$c['region']}"
+			. ($srv !== '' ? "  server=$srv" : '') . "  interface={$c['interface']}  gateway={$c['gateway']}  handshake=$hs");
 		if (!empty($state[$tun]['last_attempt'])) {
-			out("    last refresh " . date('Y-m-d H:i', $state[$tun]['last_attempt']) . ": "
+			out("    last " . (is_air($c) ? 'move' : 'refresh') . " " . date('Y-m-d H:i', $state[$tun]['last_attempt']) . ": "
 				. ($state[$tun]['result'] ?? '?')
 				. (($state[$tun]['result'] ?? '') === 'fail' ? ' - ' . ($state[$tun]['error'] ?? '') : ''));
 		}
@@ -1568,7 +2026,7 @@ try {
 			}
 			exit(cmd_provision($arg, load_ini(), in_array('--apply', $argv, true)));
 		default:
-			out("usage: pia-wg.php list [text] [-l|--loss] | generate <region> | refresh <tun|all> | check | status | pf [tun] | provision <tun> [--apply] | nat [tun] [--fix]");
+			out("usage: pia-wg.php list [airvpn] [text] [-l|--loss] | generate <region> | refresh <tun|all> | check | status | pf [tun] | provision <tun> [--apply] | nat [tun] [--fix]");
 			exit($cmd === '' ? 0 : 1);
 	}
 } catch (Throwable $e) {

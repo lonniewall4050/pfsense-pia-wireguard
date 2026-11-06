@@ -1,4 +1,4 @@
-; pia-wg.php tunnel settings - copy to /root/pia/pia-wg.ini
+; pia-wg.php tunnel settings (PIA and AirVPN) - copy to /root/pia/pia-wg.ini
 ;
 ; One section per pfSense WireGuard tunnel that pia-wg should manage.
 ;   region    = PIA region id (run: pia-wg.php list)
@@ -39,3 +39,16 @@ gateway   = PIA_WGGW
 ;nat_sources  = 192.168.20.0/24           ; subnets routed into this tunnel (qbit host's is added automatically)
 ;pf_group     = PIA_CA_FAILOVER           ; optional: tunnels sharing a pfSense gateway group;
 ;                                         ; qBittorrent follows the highest-tier one that is up
+
+; AirVPN tunnel: one AirVPN device per tunnel. Download the device's WireGuard config from
+; the Client Area Config Generator to /root/pia (chmod 600), then: pia-wg.php provision tun_wg5
+;[tun_wg5]
+;provider     = airvpn
+;config       = /root/pia/airvpn-ny.conf
+;region       = New York City, Los Angeles  ; cities, country codes or server names (pia-wg.php list airvpn)
+;interface    = opt21
+;gateway      = AIR_NY_GW
+;port_forward = yes
+;pf_port      = 41234                     ; port reserved at airvpn.org/ports for this device
+;pf_group     = US_FAILOVER
+;qbit_url     = http://192.168.20.20:8080

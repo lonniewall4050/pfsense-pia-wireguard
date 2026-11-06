@@ -1,7 +1,7 @@
-# pia-wg — PIA WireGuard manager for pfSense
+# pia-wg — PIA and AirVPN WireGuard manager for pfSense
 
 `pia-wg.php` runs **on the pfSense firewall itself** and manages Private Internet Access (PIA)
-WireGuard tunnels end to end: registering keys, rebuilding tunnels when PIA drops a key or a
+and [AirVPN](#airvpn-tunnels) WireGuard tunnels end to end: registering keys, rebuilding tunnels when PIA drops a key or a
 server goes bad, port forwarding (including qBittorrent), and building new tunnels from a few
 lines of config.
 
@@ -30,6 +30,7 @@ It uses only what pfSense already ships with: PHP, `curl` and `wg`. No WSL, Dock
   - [pf](#pf)
   - [nat](#nat)
   - [status](#status)
+- [AirVPN tunnels](#airvpn-tunnels)
 - [How the automation works](#how-the-automation-works)
 - [Port forwarding in detail](#port-forwarding-in-detail)
 - [Building a tunnel by hand](#building-a-tunnel-by-hand)
@@ -52,6 +53,7 @@ It uses only what pfSense already ships with: PHP, `curl` and `wg`. No WSL, Dock
 | Port forwarding | Obtains and keeps alive PIA's forwarded port, writes it to a pfSense port alias, and sets qBittorrent's listening port. |
 | Failover-aware forwarding | In a gateway group, qBittorrent follows the forwarded port of the highest-tier tunnel that is up. |
 | NAT audit | Checks, and with `--fix` corrects, outbound NAT on tunnel interfaces: the wrong translation address and missing subnets. |
+| AirVPN | Manages AirVPN tunnels alongside PIA ones: provisioning from AirVPN's config file, moving between servers in chosen cities, static forwarded ports, and mixed PIA/AirVPN gateway groups. |
 | Notifications | Uses pfSense's configured notification channels (email, Pushover, Telegram, …). |
 
 ---
@@ -60,7 +62,8 @@ It uses only what pfSense already ships with: PHP, `curl` and `wg`. No WSL, Dock
 
 - pfSense CE 2.7 or later. Developed on 2.9.0.
 - The **WireGuard** package installed.
-- A PIA subscription. PIA allows unlimited simultaneous connections.
+- A PIA subscription (unlimited simultaneous connections) and/or an AirVPN subscription
+  (5 simultaneous connections on a standard plan).
 - Shell access to pfSense (SSH, then menu option **8 — Shell**).
 - The **Cron** package, for automatic checks.
 - For port forwarding: a **non-US** region that supports it (for example `ca_toronto`), and
@@ -131,6 +134,7 @@ Everything lives in `/root/pia`:
 | `pia-wg.php` | The script. |
 | `credentials` | PIA username (line 1) and password (line 2). **Must be `chmod 600`.** |
 | `pia-wg.ini` | One section per managed tunnel. |
+| `*.conf` | AirVPN WireGuard configs, one per AirVPN tunnel (holds a private key: **`chmod 600`**). |
 | `ca.rsa.4096.crt` | PIA's CA certificate. Downloaded automatically on first use. |
 | `state.json` | Created automatically: last refresh results, current server per tunnel, forwarded ports, signatures, failover state. |
 | `.pid` | Lock file while `refresh`, `check`, `pf` or `provision` runs. Stale locks are ignored automatically. |
@@ -163,7 +167,7 @@ qbit_url     = http://192.168.20.20:8080
 
 | Key | Meaning |
 |---|---|
-| `region` | PIA region ID, as shown by `list` (for example `ca_toronto`). |
+| `region` | PIA region ID, as shown by `list` (for example `ca_toronto`). For AirVPN, the cities, country codes or server names to use (see [AirVPN tunnels](#airvpn-tunnels)). |
 | `interface` | pfSense interface **key** the tunnel is assigned to (`optN`, not the description). It appears in the URL `interfaces.php?if=opt18`. |
 | `gateway` | Gateway name under System → Routing → Gateways. |
 
@@ -171,7 +175,16 @@ qbit_url     = http://192.168.20.20:8080
 
 | Key | Default | Meaning |
 |---|---|---|
+| `provider` | `pia` | `pia` or `airvpn`. |
 | `down_refresh` | `120` | Seconds the gateway may be **down / high-loss** before the tunnel is moved to another server. Minimum 60. *Mark Gateway as Down* is ignored. |
+
+### AirVPN keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `config` | (required for `provision`) | Path of the WireGuard `.conf` downloaded from AirVPN's Config Generator for this tunnel's device. |
+| `pf_port` | (none) | The port reserved at airvpn.org/ports for this device. Required with `port_forward = yes`. |
+| `entry` | detected | AirVPN entry IP (1–4) to connect to. Detected from the config's endpoint; set it only if handshakes fail. |
 
 ### Optional keys: outbound NAT
 
@@ -235,6 +248,10 @@ php pia-wg.php list [text] [-l | --latency] [--loss]
 ```
 
 Lists PIA regions: ID, name, port-forwarding support, and notes (`offline`, `no-wireguard`).
+
+`list airvpn [text] [-l] [--loss]` lists AirVPN servers instead: name, city, country, load,
+users and health. The text filters the same way as an AirVPN `region`, for example
+`list airvpn "New York City, Los Angeles" -l`.
 
 | Option | Effect |
 |---|---|
@@ -431,6 +448,72 @@ expiry and any error, and for each `pf_group` it shows which tunnel qBittorrent 
 
 ---
 
+## AirVPN tunnels
+
+AirVPN tunnels sit next to PIA tunnels in the same `pia-wg.ini`, and can share gateway groups
+with them. They differ from PIA in a few ways:
+
+| | PIA | AirVPN |
+|---|---|---|
+| Keys | Registered by pia-wg; PIA expires them | Static, one AirVPN "device" per tunnel, from AirVPN's Config Generator |
+| `refresh` / automatic recovery | New key on another server in the region | Same keys, endpoint moved to the least-loaded healthy server in the region |
+| `region` | One region ID (`ca_toronto`) | Cities, country codes or server names: `New York City, Los Angeles` |
+| Forwarded port | Assigned by PIA, changes with the server; non-US only | Reserved once at airvpn.org/ports (`pf_port`); same on every server, including the US |
+| Credentials | `credentials` file | None. The public server list is used; keys come from the `.conf` |
+
+### Setting one up
+
+1. In AirVPN's **Client Area → Devices**, create a device for each tunnel (for example `pfsense-ny`
+   and `pfsense-la`). Two tunnels must never share a device.
+2. In the **Config Generator**, choose WireGuard, select that device and any server in the city
+   you want, and download the `.conf`. Copy it to pfSense and protect it:
+
+   ```sh
+   scp airvpn-ny.conf admin@<pfsense>:/root/pia/
+   chmod 600 /root/pia/airvpn-ny.conf
+   ```
+
+3. For port forwarding, reserve a port at **Client Area → Ports** and assign it to that device.
+4. Add a section and provision it:
+
+   ```ini
+   [tun_wg5]
+   provider     = airvpn
+   config       = /root/pia/airvpn-ny.conf
+   region       = New York City
+   interface    = opt21
+   gateway      = AIR_NY_GW
+   port_forward = yes
+   pf_port      = 41234
+   pf_group     = US_FAILOVER
+   qbit_url     = http://192.168.20.20:8080
+   ```
+
+   ```sh
+   php pia-wg.php provision tun_wg5          # check
+   php pia-wg.php provision tun_wg5 --apply  # build
+   ```
+
+   pia-wg starts on the least-loaded healthy server in `region`, uses the config's MTU (1320),
+   preshared key and keepalive, and gives the interface a **/31** with the other address of the pair as
+   gateway. That keeps gateway addresses unique, so several AirVPN tunnels can coexist.
+
+### Moving between servers
+
+`refresh tun_wg5` (and `check`, when the handshake is stale or the gateway stays down) moves the
+tunnel to the least-loaded healthy server matching `region`, excluding the current one. Each
+candidate must complete a WireGuard handshake within 20 seconds; up to three are tried. If none
+answers, the previous endpoint is restored and the error is reported.
+
+### Port forwarding
+
+AirVPN ports don't expire or change, so `pf` simply keeps the port alias (`AIR_PF_<TUNNEL>`) at
+`pf_port` and, with `pf_group`, points qBittorrent at the active tunnel's port. In a group, give
+each AirVPN tunnel **its own reserved port bound to its own device**. Groups can mix PIA and AirVPN
+tunnels.
+
+---
+
 ## How the automation works
 
 ```
@@ -571,7 +654,9 @@ cat /root/pia/state.json                       # what the script remembers
   about `down_refresh` seconds (minimum 60).
 - `provision --apply` creates new interfaces using WireGuard-package internals and has not been
   tested against every pfSense or package version. Back up first.
-- IPv4 only. PIA's tunnels carry no IPv6.
+- IPv4 only. PIA's tunnels carry no IPv6, and pia-wg ignores AirVPN's IPv6 address.
+- AirVPN: server moves assume all AirVPN servers share one WireGuard public key, as they do today.
+  If that changes, moves fail their handshake check and the old server is kept.
 
 ## Disclaimer
 
