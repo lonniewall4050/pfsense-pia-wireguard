@@ -2,7 +2,7 @@
 <?php
 /*
  * pia-wg.php v1.1.5 - PIA and AirVPN WireGuard tunnel manager for pfSense
- * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
+ * https://github.com/lonniewall4050/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
  * (no WSL, bash, jq or wg-quick needed) and can write a fresh key into an

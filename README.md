@@ -81,7 +81,7 @@ It uses only what pfSense already ships with: PHP, `curl` and `wg`. No WSL, Dock
    # from another machine:
    scp pia-wg.php pia-wg.ini.example admin@<pfsense>:/root/pia/
    # or directly on pfSense:
-   # fetch -o /root/pia/pia-wg.php https://raw.githubusercontent.com/<you>/pfsense-pia-wireguard/main/pia-wg.php
+   # fetch -o /root/pia/pia-wg.php https://raw.githubusercontent.com/lonniewall4050/pfsense-pia-wireguard/main/pia-wg.php
    ```
 
 3. **Create the credentials file.** Put the username on line 1 and the password on line 2:
