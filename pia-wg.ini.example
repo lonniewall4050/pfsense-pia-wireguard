@@ -1,0 +1,41 @@
+; pia-wg.php tunnel settings - copy to /root/pia/pia-wg.ini
+;
+; One section per pfSense WireGuard tunnel that pia-wg should manage.
+;   region    = PIA region id (run: pia-wg.php list)
+;   interface = pfSense interface key the tunnel is assigned to (opt17, not PIA_WG).
+;               Shown in Interfaces > Assignments when you hover/edit, or in the URL
+;               interfaces.php?if=opt17
+;   gateway   = gateway name under System > Routing > Gateways
+;
+; Each tunnel must already exist in pfSense with exactly one peer
+; (build it once in the GUI using values from: pia-wg.php generate <region>).
+
+[tun_wg1]
+region    = us_atlanta
+interface = opt17
+gateway   = PIA_WGGW
+
+; Building a NEW tunnel: add its section (unused tun_wgN, unused optN, new gateway
+; name), then run  pia-wg.php provision tun_wgN  (check only) and  --apply  to build.
+; Optional keys for provision: descr (interface name, default = gateway minus _GW),
+; monitor (default: a free public IP), tier (default: next tier in the group),
+; template (existing tunnel whose NAT rules to copy; default: one in the same group).
+
+; Optional per tunnel: move to another server when its gateway has been down or
+; high-loss this many seconds (default 120, minimum 60; 'Mark Gateway as Down' ignored):
+;down_refresh = 120
+
+;[tun_wg2]
+;region    = ca_toronto
+;interface = opt18
+;gateway   = PIA_WG2GW
+;
+; Optional port forwarding (non-US regions only; one tunnel per qBittorrent):
+;port_forward = yes
+;pf_alias     = PIA_PF_TUN_WG2            ; port alias pia-wg keeps updated (this is the default)
+;qbit_url     = http://192.168.20.20:8080 ; qBittorrent Web UI, to set its listening port
+;qbit_user    =                           ; leave blank if the Web UI whitelists pfSense's IP
+;qbit_pass    =                           ; if used, chmod 600 this file
+;nat_sources  = 192.168.20.0/24           ; subnets routed into this tunnel (qbit host's is added automatically)
+;pf_group     = PIA_CA_FAILOVER           ; optional: tunnels sharing a pfSense gateway group;
+;                                         ; qBittorrent follows the highest-tier one that is up
