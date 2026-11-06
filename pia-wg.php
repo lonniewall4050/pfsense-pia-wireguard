@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.3 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.4 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -48,7 +48,7 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.3');
+define('VERSION',       '1.1.4');
 // pfSense's own include files raise many harmless warnings, so keep them hidden, but
 // report fatal errors: pfSense's PHP CLI otherwise exits without saying why.
 ini_set('display_errors', '0');
@@ -1975,7 +1975,11 @@ function cmd_status($ini) {
 				. (($s['pf_result'] ?? '') === 'fail' ? " - FAILING: " . ($s['pf_error'] ?? '') : ''));
 		}
 	}
+	$inUse = array_filter(array_map(function ($c) { return $c['pf_group'] ?? ''; }, $ini));
 	foreach ($state['_groups'] ?? [] as $g => $gs) {
+		if (!in_array($g, $inUse, true)) {
+			continue;                           // group no longer used by any section
+		}
 		out("group $g: qBittorrent follows " . (($gs['active'] ?? '') !== '' ? "{$gs['active']} on port {$gs['qbit_port']}" : 'no tunnel (none has a working port)'));
 	}
 }
