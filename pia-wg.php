@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.1 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.2 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -48,7 +48,7 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.1');
+define('VERSION',       '1.1.2');
 // Show fatal errors on the console: pfSense's PHP CLI otherwise exits silently.
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
 ini_set('display_errors', 'stderr');
@@ -600,6 +600,12 @@ function index_by($items, $field, $value) {
 	return null;
 }
 
+/* Has this section's tunnel been built yet? (Sections waiting for provision are skipped by cron.) */
+function is_provisioned($tun, $c) {
+	pfsense_includes();
+	return config_get_path("interfaces/{$c['interface']}/if") === $tun;
+}
+
 function handshake_age($tun) {
 	exec(WG . ' show ' . escapeshellarg($tun) . ' latest-handshakes 2>/dev/null', $o, $rc);
 	if ($rc !== 0 || !$o) {
@@ -931,6 +937,9 @@ function cmd_pf($ini, $only = '', $auto = false) {
 				fail("[$tun] does not have 'port_forward = yes' in " . CONF);
 			}
 			continue;
+		}
+		if ($auto && !is_provisioned($tun, $c)) {
+			continue;                           // not built yet (waiting for provision)
 		}
 		$matched++;
 		$touched[] = $tun;
@@ -1893,6 +1902,9 @@ function cmd_check($ini) {
 	$due = [];
 	$lossDue = [];
 	foreach ($ini as $tun => $c) {
+		if (!is_provisioned($tun, $c)) {
+			continue;                           // not built yet (waiting for provision)
+		}
 		// A tunnel can be connected yet useless (heavy packet loss on PIA's server).
 		// pfSense marks its gateway down; if that lasts, move the tunnel to another server.
 		// 'force_down' (Mark Gateway as Down) is deliberately ignored.
@@ -1999,7 +2011,8 @@ function lock_acquire($cmd) {
 	});
 }
 @unlink(BASE . '/.lock');                 // lock file used by earlier versions
-if (in_array($cmd, ['refresh', 'check', 'pf', 'provision', 'nat'], true)) {
+if (in_array($cmd, ['refresh', 'check', 'pf', 'nat'], true)
+	|| ($cmd === 'provision' && in_array('--apply', $argv, true))) {
 	lock_acquire($cmd);
 }
 
