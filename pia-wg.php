@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.2 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.3 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -48,10 +48,10 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.2');
-// Show fatal errors on the console: pfSense's PHP CLI otherwise exits silently.
-error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
-ini_set('display_errors', 'stderr');
+define('VERSION',       '1.1.3');
+// pfSense's own include files raise many harmless warnings, so keep them hidden, but
+// report fatal errors: pfSense's PHP CLI otherwise exits without saying why.
+ini_set('display_errors', '0');
 register_shutdown_function(function () {
 	$e = error_get_last();
 	if ($e && in_array($e['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
