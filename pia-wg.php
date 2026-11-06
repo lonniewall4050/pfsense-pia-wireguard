@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.4 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.5 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/<you>/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -28,9 +28,10 @@
  *                                   Validate a new [tun_wgN] section and show the plan;
  *                                   with --apply, build the tunnel, peer, interface,
  *                                   gateway, group membership and NAT rules.
- *   pia-wg.php nat [tun] [--fix]    Check outbound NAT on tunnel interfaces: translation
- *                                   address and mappings for nat_sources / qBittorrent's
- *                                   subnet. --fix corrects them.
+ *   pia-wg.php nat [tun] [--fix]    Check outbound NAT on tunnel interfaces (translation
+ *                                   address, mappings for nat_sources / qBittorrent's subnet)
+ *                                   and the port-forward rule of port_forward tunnels.
+ *                                   --fix corrects them.
  *   pia-wg.php pf [tun]             Port forwarding: get/keep PIA's forwarded port for
  *                                   tunnels with port_forward = yes, update the pfSense
  *                                   port alias and qBittorrent. 'check' also does this.
@@ -48,7 +49,7 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.4');
+define('VERSION',       '1.1.5');
 // pfSense's own include files raise many harmless warnings, so keep them hidden, but
 // report fatal errors: pfSense's PHP CLI otherwise exits without saying why.
 ini_set('display_errors', '0');
@@ -1604,6 +1605,42 @@ function audit_tunnel_nat($tun, $c, $fix) {
 	return [$findings, $changed];
 }
 
+/* Does a port-forward (rdr) rule on this tunnel's interface use its forwarded-port alias? */
+function has_pf_rule($tun, $c) {
+	$alias = pf_alias_name($tun, $c);
+	foreach (as_list(config_get_path('nat/rule', [])) as $r) {
+		if (($r['interface'] ?? '') === $c['interface'] && ($r['destination']['port'] ?? '') === $alias && !isset($r['disabled'])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Port-forwarding tunnel without its port-forward rule: copy one from the 'template' tunnel or
+ * any other tunnel that has one. Returns a finding, or null when the rule exists. */
+function audit_pf_rule($tun, $c, $ini, $fix) {
+	if (strtolower($c['port_forward'] ?? '') !== 'yes' || has_pf_rule($tun, $c)) {
+		return null;
+	}
+	$alias = pf_alias_name($tun, $c);
+	$msg = "no port-forward rule on {$c['interface']} uses $alias";
+	if (!$fix) {
+		return $msg;
+	}
+	$order = array_unique(array_filter(array_merge([$c['template'] ?? ''], array_keys($ini))));
+	foreach ($order as $t) {
+		if ($t === $tun || !isset($ini[$t]) || !has_pf_rule($t, $ini[$t])) {
+			continue;
+		}
+		$p = ['ifkey' => $c['interface'], 'alias' => $alias, 'tpl_if' => $ini[$t]['interface'],
+			'descr' => config_get_path("interfaces/{$c['interface']}/descr", $tun)];
+		if (clone_port_forward($p, $t, $ini[$t])) {
+			return "$msg - copied from $t";
+		}
+	}
+	return "$msg - no other tunnel has one to copy; add it under Firewall > NAT > Port Forward";
+}
+
 function cmd_nat($ini, $only, $fix) {
 	pfsense_includes();
 	if (config_get_path('nat/outbound/mode') === 'automatic') {
@@ -1625,13 +1662,19 @@ function cmd_nat($ini, $only, $fix) {
 		if (!$f) {
 			out("$tun: outbound NAT OK");
 		}
+		if (($pf = audit_pf_rule($tun, $c, $ini, $fix)) !== null) {
+			$f[] = $pf;
+			$anyChange = $anyChange || ($fix && strpos($pf, 'copied from') !== false);
+		} elseif (strtolower($c['port_forward'] ?? '') === 'yes') {
+			out("$tun: port-forward rule OK");
+		}
 		foreach ($f as $x) {
 			out("$tun: " . ($fix ? 'FIXED: ' : 'PROBLEM: ') . $x);
 			$problems++;
 		}
 	}
 	if ($anyChange) {
-		write_config("pia-wg: outbound NAT corrected for tunnels");
+		write_config("pia-wg: NAT rules corrected for tunnels");
 		run('/etc/rc.filter_configure_sync');
 	} elseif ($problems && !$fix) {
 		out("Run again with --fix to correct these.");

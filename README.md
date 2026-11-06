@@ -421,9 +421,13 @@ Audits **outbound NAT** (manual or hybrid mode) on each tunnel's interface:
   tunnel then sends plenty of traffic but receives almost nothing back.
 - **Missing subnets:** a subnet listed in `nat_sources`, or the qBittorrent host's subnet
   (from `qbit_url`), has no mapping on the tunnel.
+- **Missing port-forward rule:** a `port_forward = yes` tunnel with no port-forward rule on its
+  interface using its alias. This happens when port forwarding is turned on after `provision`.
 
 With `--fix`, it corrects the translation addresses, adds the missing mappings (translation =
-the tunnel's own address), saves one config revision and reloads the rules. In automatic
+the tunnel's own address), copies a missing port-forward rule and its filter rule from the
+`template` tunnel or another tunnel that has one (run `pf` first so the alias exists), saves one
+config revision and reloads the rules. In automatic
 outbound NAT mode there is nothing to check, and it says so.
 
 ```
