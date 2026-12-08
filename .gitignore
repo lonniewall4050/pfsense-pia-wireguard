@@ -6,3 +6,4 @@ state.json
 *.key
 ca.rsa.4096.crt
 .DS_Store
+token.json
