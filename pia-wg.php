@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.7 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.8 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/lonniewall4050/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -49,7 +49,7 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.7');
+define('VERSION',       '1.1.8');
 // pfSense's own include files raise many harmless warnings, so keep them hidden, but
 // report fatal errors: pfSense's PHP CLI otherwise exits without saying why.
 ini_set('display_errors', '0');
@@ -750,6 +750,8 @@ function refresh_tunnel($tun, $c, $exclude = []) {
 	ensure_monitor_route($tun, $c);
 	// Reload firewall rules through pfSense's own script so every helper it needs is loaded.
 	run('/etc/rc.filter_configure_sync');
+	ensure_monitor_route($tun, $c);         // the reload can touch routes too
+	kill_monitor_states($c);
 
 	$r['summary'] = "$tun -> {$c['region']} ({$r['server_cn']} {$r['server_ip']}), address $newIp/$mask, gateway $newGw";
 	return $r;
@@ -789,6 +791,21 @@ function ensure_monitor_route($tun, $c) {
 	logmsg("$tun: monitor route for $mon pointed at " . ($curGw !== '' ? $curGw : 'nothing')
 		. ($curIf !== '' ? " via $curIf" : '') . "; reset to $gw");
 	return true;
+}
+
+/* The monitor (dpinger) pings continuously, so a firewall state it created while a refresh was
+ * still rebuilding routes - e.g. one sending its pings out the WAN - never expires and keeps
+ * the gateway at 100% loss although the tunnel works. Drop the monitor's states so the next
+ * ping takes the current route. */
+function kill_monitor_states($c) {
+	pfsense_includes();
+	$gws = as_list(config_get_path('gateways/gateway_item', []));
+	$i = index_by($gws, 'name', $c['gateway']);
+	$mon = $i === null ? '' : ($gws[$i]['monitor'] ?? '');
+	if (is_v4($mon)) {
+		exec('/sbin/pfctl -k 0.0.0.0/0 -k ' . escapeshellarg($mon) . ' 2>&1');
+	}
+	return $mon;
 }
 
 /* ---------- port forwarding ---------- */
@@ -1583,6 +1600,7 @@ function cmd_provision($tun, $ini, $apply) {
 	system_routing_configure();
 	setup_gateways_monitor();
 	ensure_monitor_route($tun, $c);
+	kill_monitor_states($c);
 	run('/etc/rc.filter_configure_sync');
 	for ($i = 0; $i < 15 && (handshake_age($tun) ?? PHP_INT_MAX) > STALE_SECS; $i++) {
 		sleep(2);
@@ -2037,7 +2055,19 @@ function cmd_check($ini) {
 		if ($bad) {
 			$state[$tun]['gw_down_since'] = $state[$tun]['gw_down_since'] ?? time();
 		} else {
-			unset($state[$tun]['gw_down_since']);
+			unset($state[$tun]['gw_down_since'], $state[$tun]['mon_reset']);
+		}
+		// Before moving a tunnel whose handshake is fine, try once per outage to clear the
+		// monitor's firewall states: a stuck state looks exactly like a dead tunnel.
+		if ($bad && empty($state[$tun]['mon_reset'])) {
+			$age = handshake_age($tun);
+			if ($age !== null && $age <= STALE_SECS) {
+				$mon = kill_monitor_states($c);
+				logmsg("$tun: gateway {$c['gateway']} is '$gs' but the tunnel is handshaking; cleared monitor states for $mon before considering a move");
+				$state[$tun]['mon_reset'] = time();
+				$state[$tun]['gw_down_since'] = time();   // give the monitor a full window again
+				continue;
+			}
 		}
 		$limit = max(60, (int)($c['down_refresh'] ?? GW_DOWN_SECS));
 		if ($bad && time() - $state[$tun]['gw_down_since'] >= $limit
