@@ -1,7 +1,7 @@
 #!/usr/local/bin/php -q
 <?php
 /*
- * pia-wg.php v1.1.5 - PIA and AirVPN WireGuard tunnel manager for pfSense
+ * pia-wg.php v1.1.7 - PIA and AirVPN WireGuard tunnel manager for pfSense
  * https://github.com/lonniewall4050/pfsense-pia-wireguard  (MIT License)
  *
  * Talks to Private Internet Access's WireGuard API directly from pfSense
@@ -49,7 +49,7 @@
  * https://github.com/pia-foss/manual-connections
  */
 
-define('VERSION',       '1.1.5');
+define('VERSION',       '1.1.7');
 // pfSense's own include files raise many harmless warnings, so keep them hidden, but
 // report fatal errors: pfSense's PHP CLI otherwise exits without saying why.
 ini_set('display_errors', '0');
@@ -84,6 +84,8 @@ define('CA_URL',        'https://raw.githubusercontent.com/pia-foss/manual-conne
 define('TOKEN_URL',     'https://www.privateinternetaccess.com/api/client/v2/token');
 define('SERVERS_URL',   'https://serverlist.piaservers.net/vpninfo/servers/v6');
 define('AIR_STATUS_URL', 'https://airvpn.org/api/status/');
+define('TOKEN_CACHE',   BASE . '/token.json');
+define('TOKEN_MAX_AGE', 6 * 3600);   // PIA tokens last 24h; renew well before that
 
 /* ---------- helpers ---------- */
 
@@ -175,7 +177,29 @@ function ensure_ca() {
 	@chmod(CA, 0644);
 }
 
+/* PIA tokens are valid for 24 hours. Reuse one for a few hours instead of logging in on every
+ * refresh and port-forward call: repeated logins get rate-limited (HTTP 429). */
 function pia_token() {
+	static $mem = null;
+	if ($mem !== null) {
+		return $mem;
+	}
+	$cache = @json_decode(@file_get_contents(TOKEN_CACHE), true);
+	if (!empty($cache['token']) && time() - (int)($cache['time'] ?? 0) < TOKEN_MAX_AGE) {
+		return $mem = $cache['token'];
+	}
+	$mem = pia_login();
+	@file_put_contents(TOKEN_CACHE, json_encode(['token' => $mem, 'time' => time()]));
+	@chmod(TOKEN_CACHE, 0600);
+	return $mem;
+}
+
+/* Forget the cached token (after PIA rejects it). */
+function pia_token_reset() {
+	@unlink(TOKEN_CACHE);
+}
+
+function pia_login() {
 	$lines = @file(CRED, FILE_IGNORE_NEW_LINES);
 	if (!$lines || count($lines) < 2) {
 		fail("put your PIA username on line 1 and password on line 2 of " . CRED);
@@ -184,10 +208,17 @@ function pia_token() {
 	if ($perms !== 0) {
 		err("WARNING: " . CRED . " is readable by other users; run: chmod 600 " . CRED);
 	}
-	$body = http(TOKEN_URL, [
-		CURLOPT_POST       => true,
-		CURLOPT_POSTFIELDS => ['username' => trim($lines[0]), 'password' => $lines[1]],
-	]);
+	try {
+		$body = http(TOKEN_URL, [
+			CURLOPT_POST       => true,
+			CURLOPT_POSTFIELDS => ['username' => trim($lines[0]), 'password' => $lines[1]],
+		]);
+	} catch (Throwable $e) {
+		if (strpos($e->getMessage(), 'HTTP 429') !== false) {
+			throw new Exception("PIA is rate-limiting logins (HTTP 429) after too many recent requests; it clears by itself, usually within an hour");
+		}
+		throw $e;
+	}
 	$j = json_decode($body, true);
 	if (empty($j['token'])) {
 		throw new Exception("PIA login failed - check the username/password in " . CRED);
@@ -260,6 +291,9 @@ function pia_addkey($region, $token, $pub, $exclude_ips = []) {
 		} catch (Throwable $e) {
 			$last = "{$s['cn']}: " . $e->getMessage();
 		}
+	}
+	if (preg_match('/token|auth|401|403/i', $last)) {
+		pia_token_reset();                  // the cached token may have been rejected
 	}
 	throw new Exception("could not register key in {$region['id']} ($last)");
 }
@@ -713,11 +747,48 @@ function refresh_tunnel($tun, $c, $exclude = []) {
 	// 3. Rebuild routes, gateway monitoring and firewall rules for the new gateway.
 	system_routing_configure();
 	setup_gateways_monitor();
+	ensure_monitor_route($tun, $c);
 	// Reload firewall rules through pfSense's own script so every helper it needs is loaded.
 	run('/etc/rc.filter_configure_sync');
 
 	$r['summary'] = "$tun -> {$c['region']} ({$r['server_cn']} {$r['server_ip']}), address $newIp/$mask, gateway $newGw";
 	return $r;
+}
+
+/* pfSense pins each gateway's monitor IP with a host route via the gateway address. After a
+ * refresh moves a tunnel to a new subnet, that route can be left pointing at the old gateway:
+ * the monitor then sees 100% loss and check would refresh the tunnel again, in a loop.
+ * Point the route at the current gateway. Returns true if it had to be fixed. */
+function ensure_monitor_route($tun, $c) {
+	pfsense_includes();
+	$gws = as_list(config_get_path('gateways/gateway_item', []));
+	$i = index_by($gws, 'name', $c['gateway']);
+	if ($i === null) {
+		return false;
+	}
+	$mon = $gws[$i]['monitor'] ?? '';
+	$gw = $gws[$i]['gateway'] ?? '';
+	if (!is_v4($mon) || !is_v4($gw) || isset($gws[$i]['monitor_disable'])) {
+		return false;
+	}
+	exec('/sbin/route -n get ' . escapeshellarg($mon) . ' 2>/dev/null', $o);
+	$curGw = $curIf = '';
+	foreach ($o as $line) {
+		if (preg_match('/^\s*gateway:\s*(\S+)/', $line, $m)) {
+			$curGw = $m[1];
+		}
+		if (preg_match('/^\s*interface:\s*(\S+)/', $line, $m)) {
+			$curIf = $m[1];
+		}
+	}
+	if ($curGw === $gw && $curIf === $tun) {
+		return false;
+	}
+	exec('/sbin/route -q delete -host ' . escapeshellarg($mon) . ' 2>/dev/null');
+	run('/sbin/route -q add -host ' . escapeshellarg($mon) . ' ' . escapeshellarg($gw));
+	logmsg("$tun: monitor route for $mon pointed at " . ($curGw !== '' ? $curGw : 'nothing')
+		. ($curIf !== '' ? " via $curIf" : '') . "; reset to $gw");
+	return true;
 }
 
 /* ---------- port forwarding ---------- */
@@ -734,6 +805,9 @@ function pf_request($srv, $path, $params, $srcIp) {
 	]);
 	$j = json_decode($body, true);
 	if (($j['status'] ?? '') !== 'OK') {
+		if (preg_match('/token|auth/i', $body)) {
+			pia_token_reset();
+		}
 		throw new Exception("PIA $path failed: " . substr(trim($body), 0, 200));
 	}
 	return $j;
@@ -1508,6 +1582,7 @@ function cmd_provision($tun, $ini, $apply) {
 	interface_configure($p['ifkey']);
 	system_routing_configure();
 	setup_gateways_monitor();
+	ensure_monitor_route($tun, $c);
 	run('/etc/rc.filter_configure_sync');
 	for ($i = 0; $i < 15 && (handshake_age($tun) ?? PHP_INT_MAX) > STALE_SECS; $i++) {
 		sleep(2);
@@ -1947,6 +2022,12 @@ function cmd_check($ini) {
 	foreach ($ini as $tun => $c) {
 		if (!is_provisioned($tun, $c)) {
 			continue;                           // not built yet (waiting for provision)
+		}
+		// A stale monitor route makes a healthy tunnel look dead: fix it and give the
+		// monitor a fresh start instead of moving the tunnel.
+		if (!is_air($c) && ensure_monitor_route($tun, $c)) {
+			unset($state[$tun]['gw_down_since']);
+			continue;
 		}
 		// A tunnel can be connected yet useless (heavy packet loss on PIA's server).
 		// pfSense marks its gateway down; if that lasts, move the tunnel to another server.

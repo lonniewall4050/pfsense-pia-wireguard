@@ -1,0 +1,9 @@
+# Never commit secrets or runtime state
+credentials
+pia-wg.ini
+state.json
+.pid
+*.key
+ca.rsa.4096.crt
+.DS_Store
+token.json
